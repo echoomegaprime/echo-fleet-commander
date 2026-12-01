@@ -9,12 +9,30 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from attention import Ledger, ecf_capture
+from doctor import SEARCH, check
 from inputs import consent_rows, node_row
 from probes import body_fields, classify, empty_worker, endpoint, now, probe, workers
 from serve import consent_state, handler
 
 
 class HealthTests(unittest.TestCase):
+    @patch("doctor.http.client.HTTPSConnection")
+    def test_doctor_calls_only_the_declared_safe_probe(self, connect):
+        client = connect.return_value
+        response = client.getresponse.return_value
+        response.status = 403
+        response.read.return_value = b'{"error":"scope_forbidden"}'
+        entry = dict(name="sdk",url="https://mcp.echo-op.com/oauth-mcp-v3",kind="oauth-resource",call_probe=SEARCH)
+        row = check(entry)
+        self.assertEqual((row["reachable"],row["consent"]),(True,"forbidden"))
+        self.assertEqual(json.loads(client.request.call_args.args[2])["method"],"tools/call")
+        response.status = 429
+        self.assertEqual(check(entry)["http_status"],429)
+        self.assertEqual(client.request.call_count,2)
+        del entry["call_probe"]
+        self.assertEqual(check(entry)["consent"],"unchecked")
+        self.assertEqual(client.request.call_count,2)
+
     def test_http_reads_cached_snapshot_only(self):
         monitor = SimpleNamespace(snapshot=b'{"workers":[]}')
         with ThreadingHTTPServer(("127.0.0.1", 0), handler(monitor)) as server:

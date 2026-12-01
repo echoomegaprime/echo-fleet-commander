@@ -11,6 +11,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from attention import Ledger, ecf_capture, log
+from doctor import poll as poll_doctor
 from inputs import Broker, consent_rows, feed, node_row, services
 from probes import NODES, empty_worker, manifest, now, workers
 
@@ -32,8 +33,8 @@ class Monitor:
     def __init__(self, args):
         self.args = args
         self.ledger = Ledger(args.state_dir / "transitions.json")
-        self.nexus = Broker(args.nexus) if args.nexus else None
-        self.doctor = Broker(args.doctor) if args.doctor else None
+        self.nexus = Broker(args.nexus, public_nexus=True) if args.nexus else None
+        self.node_input = "observation-feed"
         self.ecf = Broker(args.ecf) if args.ecf else None
         self.snapshot = None
         self.consents = []
@@ -42,17 +43,17 @@ class Monitor:
         self.names = manifest(args.manifest)
 
     def doctor_cycle(self):
-        if self.doctor:
-            doc, err = self.doctor.call("connector_doctor", {})
-        else:
-            doc, err = feed(self.args.doctor_feed), None
+        doc = poll_doctor(self.args.doctor_registry) if self.args.doctor_registry else {}
+        supplied = feed(self.args.doctor_feed)
+        if isinstance(supplied.get("connectors"), list):
+            doc = {"connectors":doc.get("connectors", []) + supplied["connectors"]}
         observed = {(r["client"], r["name"]):r for r in consent_rows(doc)}
         for old in self.consents:
             key = (old["client"], old["name"])
             if key not in observed and "connectors" not in doc:
                 observed[key] = dict(old, consent="unchecked", reachable=None, checked_at=None)
         self.consents = list(observed.values())
-        self.doctor_state = err or ("observed" if "connectors" in doc else "unavailable")
+        self.doctor_state = "observed" if "connectors" in doc else "unavailable"
         self.ledger.observe((f"connector/{r['client']}/{r['name']}", dict(
             state=consent_state(r), source="doctor", observed_at=r["checked_at"])) for r in self.consents)
 
@@ -69,12 +70,17 @@ class Monitor:
             log("manifest_unavailable")
         nodes = []
         snapshots = cached.get("nodes", {})
+        refusal = None
         for name in NODES:
-            if self.nexus:
-                data, _ = self.nexus.call("node_status", {"node": name.lower()})
-            else:
-                data = snapshots.get(name, {}) if isinstance(snapshots, dict) else {}
+            data = snapshots.get(name, {}) if isinstance(snapshots, dict) else {}
+            if self.nexus and not refusal:
+                live, err = self.nexus.call("node_status", {"node":name.lower()})
+                if err in ("http_401","http_403","rate_limited"):
+                    refusal = err
+                if live.get("node") == name.lower():
+                    data = live
             nodes.append(node_row(name, data))
+        self.node_input = refusal or ("node_status" if self.nexus else "observation-feed")
         checks = services(cached, table, self.args.esh_port)
         for node in nodes:
             node["services"] = [s for s in checks if s["node"] == node["name"]]
@@ -102,7 +108,7 @@ class Monitor:
             self.ledger.deliver(lambda item: ecf_capture(self.ecf.call, item))
         self.snapshot = json.dumps(dict(**self.last_fleet, connectors=self.consents,
             attention=self.ledger.data["attention"], inputs=dict(
-                nodes="broker" if self.nexus else "observation-feed", doctor=self.doctor_state,
+                nodes=self.node_input, doctor=self.doctor_state,
                 ecf="broker" if self.ecf else "host-outbox",
                 pending_attention=len(self.ledger.data["pending"]))), separators=(",", ":")).encode()
 
@@ -159,7 +165,7 @@ def main():
     p.add_argument("--observations", type=Path)
     p.add_argument("--doctor-feed", type=Path)
     p.add_argument("--nexus")
-    p.add_argument("--doctor")
+    p.add_argument("--doctor-registry", type=Path)
     p.add_argument("--ecf")
     p.add_argument("--esh-port", type=int)
     p.add_argument("--port", type=int, default=18742)

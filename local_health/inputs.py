@@ -25,23 +25,27 @@ def feed(path):
 
 class Broker:
     """Fixed tools/call over an already admitted loopback, stateless JSON transport."""
-    def __init__(self, url):
+    def __init__(self, url, *, public_nexus=False):
         loc = urlsplit(url)
-        if (loc.scheme != "http" or loc.hostname != "127.0.0.1" or not loc.port
-                or loc.username or loc.password or loc.query or loc.fragment):
+        self.tls = public_nexus and url == "https://mcp.echo-op.com/oauth-mcp-nexus-v1"
+        if not self.tls and (loc.scheme != "http" or loc.hostname != "127.0.0.1" or not loc.port
+                             or loc.username or loc.password or loc.query or loc.fragment):
             raise ValueError("expected a credential-free loopback broker")
-        self.port = loc.port
+        self.host = loc.hostname
+        self.port = loc.port or 443
         self.path = loc.path or "/"
         self.rate_limited = False
 
     def call(self, tool, args):
         if self.rate_limited:
             return {}, "rate_limited"
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=4)
+        cls = http.client.HTTPSConnection if self.tls else http.client.HTTPConnection
+        conn = cls(self.host, self.port, timeout=4)
         try:
             payload = dict(jsonrpc="2.0", id=1, method="tools/call", params=dict(name=tool, arguments=args))
             conn.request("POST", self.path, json.dumps(payload),
-                         {"Content-Type": "application/json", "Accept": "application/json, text/event-stream"})
+                         {"User-Agent":"EchoFleetHealth/1.0", "Content-Type":"application/json",
+                          "Accept":"application/json, text/event-stream"})
             response = conn.getresponse()
             if response.status == 429:
                 self.rate_limited = True
